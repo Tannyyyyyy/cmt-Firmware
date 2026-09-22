@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 #include "../signal_bits.h"
 
@@ -109,6 +110,58 @@ int main()
     assert(near(applyScale(extractRaw(gw1, 5, dm),  dm),       2.0f));
     assert(near(applyScale(extractRaw(gw1, 5, cg),  cg),       3.0f));
     assert(near(applyScale(extractRaw(gw1, 5, soc), soc),     85.0f));
+    // --- insertRaw round-trip -----------------------------------------------
+    // The bench injector encodes with insertRaw; the firmware decodes with
+    // extractRaw. If the two ever disagree, 'fakecan' publishes wrong numbers
+    // that still look plausible on a dashboard - exactly the class of bug this
+    // file exists to catch. Both endians, signed and unsigned, packed together.
+    //
+    // Note 'power': a SIGNED 16-bit field with offset +32768, so its physical
+    // range is 0..65535, not +/-32768. Round-tripping a negative value through
+    // it would wrap, which is a property of the DBC row, not of insertRaw.
+    {
+        uint8_t buf[8] = {0};
+
+        insertRaw(buf, 8, sp,   unapplyScale( 60.0f, sp));
+        insertRaw(buf, 8, pw,   unapplyScale( 15.0f, pw));
+        insertRaw(buf, 8, bt1,  unapplyScale( 40.0f, bt1));   // Motorola, offset -40
+        insertRaw(buf, 8, mcut, unapplyScale( 37.0f, mcut));
+        insertRaw(buf, 8, bv,   unapplyScale(400.0f, bv));
+        insertRaw(buf, 8, vs,   unapplyScale(  2.0f, vs));    // 2-bit enum
+        insertRaw(buf, 8, flt,  unapplyScale(  1.0f, flt));   // single bit
+        insertRaw(buf, 8, wrn,  unapplyScale(  0.0f, wrn));
+
+        assert(near(applyScale(extractRaw(buf, 8, sp),   sp),    60.0f));
+        assert(near(applyScale(extractRaw(buf, 8, pw),   pw),    15.0f));
+        assert(near(applyScale(extractRaw(buf, 8, bt1),  bt1),   40.0f));
+        assert(near(applyScale(extractRaw(buf, 8, mcut), mcut),  37.0f));
+        assert(near(applyScale(extractRaw(buf, 8, bv),   bv),   400.0f));
+        assert(near(applyScale(extractRaw(buf, 8, vs),   vs),     2.0f));
+        assert(near(applyScale(extractRaw(buf, 8, flt),  flt),    1.0f));
+        assert(near(applyScale(extractRaw(buf, 8, wrn),  wrn),    0.0f));
+
+        // Packing one signal must not disturb its neighbours in the same frame.
+        insertRaw(buf, 8, wrn, unapplyScale(1.0f, wrn));
+        assert(near(applyScale(extractRaw(buf, 8, vs),  vs),   2.0f));
+        assert(near(applyScale(extractRaw(buf, 8, flt), flt),  1.0f));
+        assert(near(applyScale(extractRaw(buf, 8, bv),  bv), 400.0f));
+
+        // Short frame: the 5-byte VCU_GW_1 layout, Intel 24-bit plus Motorola
+        // nibbles sharing byte 3. These four signals cover all 5 bytes, so
+        // encoding them must reproduce the documented payload byte for byte.
+        uint8_t b1[5] = {0};
+        insertRaw(b1, 5, odo, unapplyScale(123456.0f, odo));
+        insertRaw(b1, 5, dm,  unapplyScale(     2.0f, dm));
+        insertRaw(b1, 5, cg,  unapplyScale(     3.0f, cg));
+        insertRaw(b1, 5, soc, unapplyScale(    85.0f, soc));
+        assert(std::memcmp(b1, gw1, 5) == 0);
+
+        // A signal that does not fit must leave the buffer alone, not corrupt it.
+        uint8_t small[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+        insertRaw(small, 4, soc, 0x7F);
+        assert(small[0] == 0xDE && small[1] == 0xAD && small[2] == 0xBE && small[3] == 0xEF);
+    }
+
 
     std::printf("all decoder checks passed\n");
     return 0;

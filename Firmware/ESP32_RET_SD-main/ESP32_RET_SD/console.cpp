@@ -240,6 +240,7 @@ void Console::printMenu()
     Serial.println(F("  adc               print ADC channels (ADS1115)"));
     Serial.println(F("  i2cscan           list devices responding on the I2C bus"));
     Serial.println(F("  cantest [n] [force]  CAN loopback self-test, no second node needed"));
+    Serial.println(F("  fakecan [secs]    inject synthetic decodable frames - no bus needed"));
     Serial.println(F("  counters          reset the frame / publish counters"));
     Serial.println(F("  save              write settings to NVS"));
     Serial.println(F("  defaults          erase NVS, restore compile-time values"));
@@ -296,6 +297,93 @@ bool Console::processByte(uint8_t c)
     return false;
 }
 
+/*
+ * Bench frame injector.
+ *
+ * Fabricates VCU_GW_0 / VCU_GW_1 payloads and hands them straight to
+ * signalDB.decodeFrame(), bypassing the CAN controller entirely - so it works
+ * with no bus, no transceiver and no second node. The existing publish path on
+ * core 0 then batches and sends them exactly as it would real traffic.
+ *
+ * This is NOT a CAN test: 'cantest' covers the driver and the wiring. This
+ * covers everything downstream of decode - the signal table, the batcher, MQTT
+ * and whatever is listening on the other end.
+ *
+ * Values sweep over a plausible drive cycle rather than sitting still, because
+ * the publisher only sends signals that CHANGED since the last batch; constant
+ * values would be suppressed after the first one and look like a dead link.
+ */
+static void fakeCan(uint32_t seconds)
+{
+    Serial.printf("\n  injecting synthetic VCU frames for %lu s at 10 Hz\n",
+                  (unsigned long)seconds);
+    Serial.println(F("  ids 0xA2100 / 0xA2101 - watch 'signals', or your broker\n"));
+
+    const uint32_t startMs = millis();
+    const uint32_t endMs   = startMs + seconds * 1000UL;
+    uint32_t ticks = 0;
+
+    while ((int32_t)(millis() - endMs) < 0) {
+        const float t = (millis() - startMs) / 1000.0f;
+
+        // A slow triangle over the speed range, with everything else derived
+        // from it so the numbers stay self-consistent on a dashboard.
+        const float phase = fmodf(t, 60.0f) / 60.0f;            // 0..1 over a minute
+        const float speed = (phase < 0.5f) ? phase * 2.0f * 90.0f
+                                           : (1.0f - phase) * 2.0f * 90.0f;
+        const float power = 15.0f + speed * 0.8f;               // kW, rises with speed
+        const float soc   = 85.0f - phase * 5.0f;               // drifts down
+        const float odo   = 123456.0f + t * (speed / 3600.0f);  // km
+
+        CAN_FRAME f0 = {};
+        f0.id = 0xA2100; f0.extended = 1; f0.rtr = 0; f0.length = 8;
+        memset(f0.data.uint8, 0, 8);
+        for (size_t i = 0; i < SIGNAL_TABLE_LEN; i++) {
+            const SignalDef &d = SIGNAL_TABLE[i];
+            if (d.canId != 0xA2100) continue;
+            float v = 0.0f;
+            if      (!strcmp(d.name, "speed"))         v = speed;
+            else if (!strcmp(d.name, "power"))         v = power;
+            else if (!strcmp(d.name, "batt_temp_1"))   v = 28.0f + phase * 6.0f;
+            else if (!strcmp(d.name, "mcu_temp"))      v = 35.0f + phase * 10.0f;
+            else if (!strcmp(d.name, "batt_voltage"))  v = 400.0f - speed * 0.1f;
+            else if (!strcmp(d.name, "vehicle_state")) v = 2.0f;      // running
+            else if (!strcmp(d.name, "fault"))         v = 0.0f;
+            else if (!strcmp(d.name, "warning"))       v = (speed > 80.0f) ? 1.0f : 0.0f;
+            insertRaw(f0.data.uint8, 8, d, unapplyScale(v, d));
+        }
+        signalDB.decodeFrame(f0);
+
+        CAN_FRAME f1 = {};
+        f1.id = 0xA2101; f1.extended = 1; f1.rtr = 0; f1.length = 5;
+        memset(f1.data.uint8, 0, 8);
+        for (size_t i = 0; i < SIGNAL_TABLE_LEN; i++) {
+            const SignalDef &d = SIGNAL_TABLE[i];
+            if (d.canId != 0xA2101) continue;
+            float v = 0.0f;
+            if      (!strcmp(d.name, "distance_total")) v = odo;
+            else if (!strcmp(d.name, "drive_mode"))     v = 2.0f;
+            else if (!strcmp(d.name, "current_gear"))   v = 3.0f;      // D
+            else if (!strcmp(d.name, "soc"))            v = soc;
+            insertRaw(f1.data.uint8, 5, d, unapplyScale(v, d));
+        }
+        signalDB.decodeFrame(f1);
+
+        // One progress line a second, so a long run shows it is still alive.
+        if (++ticks % 10 == 0) {
+            Serial.printf("    %3lus  speed %5.1f km/h  power %5.1f kW  soc %4.1f%%\n",
+                          (unsigned long)(ticks / 10), speed, power, soc);
+        }
+
+        // Console input is not serviced while this runs, so keep it short and
+        // let the network task on core 0 breathe between frames.
+        delay(100);
+    }
+
+    Serial.printf("\n  done - %lu frame pairs injected. Check 'status' for publish counts.\n\n",
+                  (unsigned long)ticks);
+}
+
 void Console::handleLine()
 {
     // Split the leading verb from the rest of the line.
@@ -320,6 +408,19 @@ void Console::handleLine()
 
     } else if (strcasecmp(line, "signals") == 0) {
         signalDB.dumpToSerial();
+
+    } else if (strcasecmp(line, "fakecan") == 0) {
+        // Bench only: synthesise decodable frames when there is no bus attached.
+        uint32_t secs = 30;
+        if (args != nullptr && *args != '\0') {
+            const long v = strtol(args, nullptr, 10);
+            if (v < 1 || v > 3600) {
+                Serial.println(F("usage: fakecan [seconds 1..3600]"));
+                return;
+            }
+            secs = (uint32_t)v;
+        }
+        fakeCan(secs);
 
     } else if (strcasecmp(line, "trip") == 0) {
         if (args == nullptr || *args == '\0') {

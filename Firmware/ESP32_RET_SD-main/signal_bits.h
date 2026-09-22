@@ -20,6 +20,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <math.h>
 
 enum SignalEndian : uint8_t {
     SIG_INTEL    = 0,   // little-endian
@@ -90,6 +91,54 @@ inline uint64_t extractRaw(const uint8_t *data, uint8_t dlc, const SignalDef &de
     const uint64_t mask = (def.bitLength >= 64) ? UINT64_MAX
                                                 : (((uint64_t)1 << def.bitLength) - 1);
     return word & mask;
+}
+
+/*
+ * Write a raw bit field INTO a payload - the exact inverse of extractRaw.
+ *
+ * Only the bench frame injector ('fakecan' on the console) needs this, but it
+ * lives here beside extractRaw so the two stay in step and test_decode.cpp can
+ * round-trip them. Bits outside the field are left untouched, so several
+ * signals can be packed into the same frame by calling this once each.
+ */
+inline void insertRaw(uint8_t *data, uint8_t dlc, const SignalDef &def, uint64_t raw)
+{
+    if (!signalFits(def, dlc)) return;
+
+    const uint64_t mask = (def.bitLength >= 64) ? UINT64_MAX
+                                                : (((uint64_t)1 << def.bitLength) - 1);
+    raw &= mask;
+
+    if (def.endian == SIG_INTEL) {
+        if (def.startBit >= 64) return;
+        // Assemble little-endian, clear the field, drop the value in, write back.
+        uint64_t word = 0;
+        for (int i = (int)dlc - 1; i >= 0; i--) word = (word << 8) | data[i];
+        word &= ~(mask << def.startBit);
+        word |= (raw << def.startBit);
+        for (uint8_t i = 0; i < dlc; i++) data[i] = (uint8_t)(word >> (8 * i));
+    } else {
+        // Big-endian: the payload is left-aligned in a 64-bit word, exactly as
+        // extractRaw assembles it, so the same shift applies in reverse.
+        const uint16_t msbIndex = signalEndBit(def) - def.bitLength;
+        if (msbIndex + def.bitLength > 64) return;
+        const uint8_t shift = (uint8_t)(64 - msbIndex - def.bitLength);
+
+        uint64_t word = 0;
+        for (uint8_t i = 0; i < 8; i++) word = (word << 8) | (uint64_t)(i < dlc ? data[i] : 0x00);
+        word &= ~(mask << shift);
+        word |= (raw << shift);
+        for (uint8_t i = 0; i < dlc; i++) data[i] = (uint8_t)(word >> (8 * (7 - i)));
+    }
+}
+
+// Engineering units -> raw bits, the inverse of applyScale. Used with insertRaw.
+inline uint64_t unapplyScale(float physical, const SignalDef &def)
+{
+    const double r = ((double)physical - (double)def.offset) / (double)def.scale;
+    const uint64_t mask = (def.bitLength >= 64) ? UINT64_MAX
+                                                : (((uint64_t)1 << def.bitLength) - 1);
+    return (uint64_t)(int64_t)llround(r) & mask;
 }
 
 // Raw bits -> engineering units. Sign-extends first, otherwise negative currents
