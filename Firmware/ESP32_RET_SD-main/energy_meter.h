@@ -89,6 +89,7 @@ private:
     int _idxVolt;
     int _idxPackCurr;
     int _idxHvCurr;
+    int _idxPower;       // direct power signal (kW), used when no current is on the bus
     int _idxSpeed;
     int _idxOdo;
     bool _resolved;

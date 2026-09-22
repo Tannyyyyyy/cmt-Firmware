@@ -39,34 +39,36 @@ bool EnergyMeter::begin()
 
     // Resolve the signal names once. Every one of these is a string compare
     // through the whole table, so it happens here and never again.
-    _idxVolt     = signalDB.findIndex("packVolt");
+    // Names match the signal table in signal_db.cpp for this vehicle. A pack
+    // that reports power directly (this board) needs no current signal at all;
+    // one that reports voltage + current still works through the V*I path below.
+    _idxVolt     = signalDB.findIndex("batt_voltage");
     _idxPackCurr = signalDB.findIndex("packCurr");
     _idxHvCurr   = signalDB.findIndex("hvCurr");
+    _idxPower    = signalDB.findIndex("power");
     _idxSpeed    = signalDB.findIndex("speed");
-    _idxOdo      = signalDB.findIndex("odo");
+    _idxOdo      = signalDB.findIndex("distance_total");
+
+    const bool haveCurrentPath = (_idxVolt >= 0) && (_idxPackCurr >= 0 || _idxHvCurr >= 0);
+    const bool havePowerPath    = (_idxPower >= 0);
 
     // Report exactly what is missing rather than silently reading zero forever.
-    if (_idxVolt < 0) {
-        logError("energy meter: no 'packVolt' signal in the table - "
-                      "consumption cannot be calculated");
-    }
-    if (_idxPackCurr < 0 && _idxHvCurr < 0) {
-        logError("energy meter: neither 'hvCurr' nor 'packCurr' is in the "
-                      "table - consumption cannot be calculated");
+    if (!haveCurrentPath && !havePowerPath) {
+        logError("energy meter: need a 'power' signal, or 'batt_voltage' plus "
+                      "'hvCurr'/'packCurr' - consumption cannot be calculated");
     }
     if (_idxOdo < 0 && _idxSpeed < 0) {
-        logError("energy meter: neither 'odo' nor 'speed' is in the table - "
-                      "distance cannot be measured, so Wh/km is unavailable");
-    }
-    if (cfg.useHvCurrent && _idxHvCurr < 0 && _idxPackCurr >= 0) {
-        logWarn("energy meter: 'hvCurr' selected but not in the table - "
-                     "falling back to 'packCurr'");
+        logError("energy meter: neither 'distance_total' nor 'speed' is in the "
+                      "table - distance cannot be measured, so Wh/km is unavailable");
     }
     if (_idxOdo < 0 && _idxSpeed >= 0) {
         logInfo("energy meter: no odometer signal, integrating speed for distance");
     }
+    if (havePowerPath) {
+        logInfo("energy meter: integrating the 'power' signal directly");
+    }
 
-    _resolved = (_idxVolt >= 0) && (_idxPackCurr >= 0 || _idxHvCurr >= 0);
+    _resolved = haveCurrentPath || havePowerPath;
 
     load();
 
@@ -145,8 +147,15 @@ void EnergyMeter::update()
     const bool haveO = (_idxOdo >= 0) && signalDB.getValue(_idxOdo, odo, ageO) &&
                        ageO <= ENERGY_SIGNAL_TIMEOUT_MS;
 
+    // Direct power signal (kW). This board reports power on the bus, so we
+    // integrate it straight rather than reconstructing it from V*I.
+    float powerKw = 0.0f;
+    const bool haveP = (_idxPower >= 0) && signalDB.getValue(_idxPower, powerKw, ageI) &&
+                       ageI <= ENERGY_SIGNAL_TIMEOUT_MS;
+
     // Normalise so that positive always means "energy leaving the pack".
-    curr *= (float)cfg.currentSign;
+    curr    *= (float)cfg.currentSign;
+    powerKw *= (float)cfg.currentSign;   // ponytail: power reuses currentSign, add a powerSign knob only if a pack needs the opposite convention
 
     const float dtHours = elapsed / 3600000.0f;
 
@@ -167,9 +176,13 @@ void EnergyMeter::update()
     }
 
     // --- power and energy -------------------------------------------------
+    // Prefer the direct power signal; fall back to V*I where a pack reports
+    // current instead. Either way powerW is signed: positive = discharge.
     float powerW = 0.0f;
-    const bool integrating = haveV && haveI;
-    if (integrating) {
+    const bool integrating = haveP || (haveV && haveI);
+    if (haveP) {
+        powerW = powerKw * 1000.0f;
+    } else if (haveV && haveI) {
         powerW = volt * curr;
     }
 
@@ -178,7 +191,11 @@ void EnergyMeter::update()
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) != pdTRUE) return;
 
     _volt        = haveV ? volt : 0.0f;
-    _current     = haveI ? curr : 0.0f;
+    // Show measured current if the bus carries it, otherwise back it out of
+    // power and voltage so the console still reads amps.
+    _current     = haveI ? curr
+                 : (haveV && volt > 1.0f) ? powerW / volt
+                 : 0.0f;
     _powerKw     = powerW / 1000.0f;
     _speed       = haveS ? speed : 0.0f;
     _integrating = integrating;
@@ -310,7 +327,7 @@ void EnergyMeter::printToSerial()
     Serial.println(F("  ------------------------------------------------------------"));
     if (!_resolved) {
         Serial.println(F("  NOT RUNNING - required signals are missing from the table"));
-        Serial.println(F("  need 'packVolt' plus one of 'hvCurr' / 'packCurr'\n"));
+        Serial.println(F("  need a 'power' signal, or 'batt_voltage' + 'hvCurr'/'packCurr'\n"));
         return;
     }
     Serial.printf("  integrating   : %s\n", s.integrating ? "yes" : "no (signals stale or absent)");

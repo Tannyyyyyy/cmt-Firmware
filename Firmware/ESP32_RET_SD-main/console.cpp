@@ -369,6 +369,11 @@ static void fakeCan(uint32_t seconds)
         }
         signalDB.decodeFrame(f1);
 
+        // This loop blocks loop(), so the energy integrator would otherwise never
+        // tick while we inject. Drive it here so energy/consumption populate on
+        // the bench exactly as they would from a real bus.
+        energyMeter.update();
+
         // One progress line a second, so a long run shows it is still alive.
         if (++ticks % 10 == 0) {
             Serial.printf("    %3lus  speed %5.1f km/h  power %5.1f kW  soc %4.1f%%\n",
